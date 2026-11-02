@@ -153,7 +153,8 @@ export const exportAllData = (
   fileName: string,
   retirementGoal?: RetirementGoal | null,
   feeSettings?: FeeSettings,
-  homeScreenPreference?: string
+  homeScreenPreference?: string,
+  foregroundFetchInterval?: number
 ) => {
     const sheets: { name: string, data: any[] }[] = [];
     const brokerMap = new Map((brokers || []).map(b => [b.id, b.name]));
@@ -369,6 +370,7 @@ export const exportAllData = (
     }
 
     const appSettingsData: { '설정명': string; '설정값': string }[] = [
+        { '설정명': '앱 활성화 조회 주기 (초)', '설정값': String(foregroundFetchInterval || 10) },
         { '설정명': '백그라운드 조회 주기 (분)', '설정값': String(backgroundFetchInterval) },
         { '설정명': '홈 화면 요약 정보 표시', '설정값': showSummary ? '예' : '아니오' }
     ];

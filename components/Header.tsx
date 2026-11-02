@@ -31,6 +31,7 @@ const screenTitles: Record<Screen, string> = {
   [Screen.HoldingsStatus]: '포트폴리오 가꾸기',
   [Screen.GoalInvesting]: '목표 달성',
   [Screen.AssetAllocation]: '통합 비중분석',
+  [Screen.ReturnAnalysis]: '상세 수익률 분석',
 };
 
 const Header: React.FC<HeaderProps> = ({

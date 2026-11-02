@@ -13,6 +13,7 @@ import MenuScreen from './screens/MenuScreen';
 import HoldingsStatusScreen from './screens/HoldingsStatusScreen';
 import AssetAllocationScreen from './screens/AssetAllocationScreen';
 import RetirementGoalScreen from './screens/RetirementGoalScreen';
+import ReturnAnalysisScreen from './screens/ReturnAnalysisScreen';
 import PasswordScreen from './screens/PasswordScreen';
 import BottomNav from './components/BottomNav';
 import Header from './components/Header';
@@ -257,7 +258,8 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
   const [initialPortfolio, setInitialPortfolio] = useLocalStorage<InitialPortfolio>('initialPortfolio', DEFAULT_INITIAL_PORTFOLIO);
   const [monthlyValues, setMonthlyValues] = useLocalStorage<MonthlyAccountValue[]>('monthlyValues', []);
   const [stockPrices, setStockPrices] = useLocalStorage<{ [key: string]: number }>('stockPrices', {});
-  const [backgroundFetchInterval, setBackgroundFetchInterval] = useLocalStorage<number>('backgroundFetchInterval', 30);
+  const [foregroundFetchInterval, setForegroundFetchInterval] = useLocalStorage<number>('foregroundFetchInterval', 10);
+  const [backgroundFetchInterval, setBackgroundFetchInterval] = useLocalStorage<number>('backgroundFetchInterval', 5);
   const [showSummary, setShowSummary] = useLocalStorage<boolean>('showSummary', true);
   const [historicalGains, setHistoricalGains] = useLocalStorage<HistoricalGain[]>('historicalGains', []);
   const [alertThresholds, setAlertThresholds] = useLocalStorage<AlertThresholds>('alertThresholds', DEFAULT_ALERT_THRESHOLDS);
@@ -296,6 +298,7 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
           const settings = userSnap.data();
           if (settings.initialPortfolio) setInitialPortfolio(settings.initialPortfolio);
           if (settings.alertThresholds) setAlertThresholds(settings.alertThresholds);
+          if (settings.foregroundFetchInterval) setForegroundFetchInterval(settings.foregroundFetchInterval);
           if (settings.backgroundFetchInterval) setBackgroundFetchInterval(settings.backgroundFetchInterval);
           if (settings.showSummary !== undefined) setShowSummary(settings.showSummary);
           if (settings.theme) setTheme(settings.theme);
@@ -426,7 +429,7 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
       setIsInitialSyncDone(true);
       isSyncingRef.current = false;
     }
-  }, [setBrokers, setAccounts, setBankAccounts, setStocks, setTrades, setTransactions, setInvestmentGoals, setMonthlyValues, setHistoricalGains, setInitialPortfolio, setAlertThresholds, setBackgroundFetchInterval, setShowSummary, setTheme, setHomeScreenPreference, setRetirementGoal, setPassword, setFeeSettings]);
+  }, [setBrokers, setAccounts, setBankAccounts, setStocks, setTrades, setTransactions, setInvestmentGoals, setMonthlyValues, setHistoricalGains, setInitialPortfolio, setAlertThresholds, setForegroundFetchInterval, setBackgroundFetchInterval, setShowSummary, setTheme, setHomeScreenPreference, setRetirementGoal, setPassword, setFeeSettings]);
 
   const syncRef = useRef(syncDataWithFirestore);
   useEffect(() => {
@@ -472,6 +475,7 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
           email: user.email,
           initialPortfolio,
           alertThresholds,
+          foregroundFetchInterval,
           backgroundFetchInterval,
           showSummary,
           theme,
@@ -485,7 +489,7 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
       }
     }, 2000);
     return () => clearTimeout(timeout);
-  }, [initialPortfolio, alertThresholds, backgroundFetchInterval, showSummary, theme, homeScreenPreference, retirementGoal, password, feeSettings, user, isInitialSyncDone]);
+  }, [initialPortfolio, alertThresholds, foregroundFetchInterval, backgroundFetchInterval, showSummary, theme, homeScreenPreference, retirementGoal, password, feeSettings, user, isInitialSyncDone]);
 
   const handleGoogleLogin = async () => {
     try {
@@ -553,6 +557,7 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
         email: user.email,
         initialPortfolio,
         alertThresholds,
+        foregroundFetchInterval,
         backgroundFetchInterval,
         showSummary,
         theme,
@@ -569,7 +574,7 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
     } finally {
       setIsDataOperationInProgress(false);
     }
-  }, [user, brokers, accounts, bankAccounts, stocks, trades, transactions, investmentGoals, monthlyValues, historicalGains, initialPortfolio, alertThresholds, backgroundFetchInterval, showSummary, theme, homeScreenPreference, retirementGoal, password, feeSettings]);
+  }, [user, brokers, accounts, bankAccounts, stocks, trades, transactions, investmentGoals, monthlyValues, historicalGains, initialPortfolio, alertThresholds, foregroundFetchInterval, backgroundFetchInterval, showSummary, theme, homeScreenPreference, retirementGoal, password, feeSettings]);
 
   const handleManualRefresh = async () => {
     if (isRefreshing) return;
@@ -744,11 +749,19 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
     return [...new Set(tickers)];
   }, [trades, stockMap]);
 
+  const isFetchingPricesRef = useRef(false);
+
   const fetchAndSetPrices = useCallback(async (): Promise<boolean> => {
     if (tickersToFetch.length === 0) {
       console.log('No stocks to fetch prices for.');
       return true;
     }
+
+    if (isFetchingPricesRef.current) {
+      console.log('Price fetch already in progress, skipping duplicate poll.');
+      return true;
+    }
+    isFetchingPricesRef.current = true;
   
     try {
       console.log(`Fetching prices for ${tickersToFetch.length} tickers...`);
@@ -771,15 +784,17 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
     } catch (error) {
       console.warn('An unexpected error occurred during price fetch (will be retried):', error);
       return false;
+    } finally {
+      isFetchingPricesRef.current = false;
     }
   }, [tickersToFetch, setStockPrices]);
 
   const timeoutIdRef = useRef<number | null>(null);
 
   useEffect(() => {
-    const FOREGROUND_INTERVAL = 15 * 60 * 1000;
-    const BACKGROUND_INTERVAL = backgroundFetchInterval * 60 * 1000;
-    const FAILURE_RETRY_INTERVAL = 15 * 60 * 1000;
+    const FOREGROUND_INTERVAL = Math.max(3, Number(foregroundFetchInterval) || 10) * 1000;
+    const BACKGROUND_INTERVAL = Math.max(1, Number(backgroundFetchInterval) || 5) * 60 * 1000;
+    const FAILURE_RETRY_INTERVAL = Math.max(10, Number(foregroundFetchInterval) || 10) * 1000;
 
     const clearExistingTimeout = () => {
         if (timeoutIdRef.current) {
@@ -791,15 +806,16 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
     const poll = async () => {
         const wasSuccessful = await fetchAndSetPrices();
         
-        let interval;
+        let interval: number;
         if (wasSuccessful) {
             interval = document.visibilityState === 'visible'
                 ? FOREGROUND_INTERVAL
                 : BACKGROUND_INTERVAL;
-            console.log(`Fetch successful. Next poll scheduled in ${interval / 60000} minutes.`);
+            const unit = document.visibilityState === 'visible' ? `${interval / 1000}s` : `${interval / 60000}m`;
+            console.log(`Fetch successful. Next poll scheduled in ${unit}.`);
         } else {
             interval = FAILURE_RETRY_INTERVAL;
-            console.log(`Fetch failed. Retrying in ${interval / 60000} minutes.`);
+            console.log(`Fetch failed. Retrying in ${interval / 1000}s.`);
         }
         
         clearExistingTimeout();
@@ -812,15 +828,16 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
             ? FOREGROUND_INTERVAL
             : BACKGROUND_INTERVAL;
         
-        console.log(`Next price fetch scheduled in ${interval / 60000} minutes.`);
+        const unit = document.visibilityState === 'visible' ? `${interval / 1000}s` : `${interval / 60000}m`;
+        console.log(`Next price fetch scheduled in ${unit}.`);
         timeoutIdRef.current = window.setTimeout(poll, interval);
     };
 
     const handleVisibilityChange = () => {
         clearExistingTimeout();
         if (document.visibilityState === 'visible') {
-            console.log("App is active. Resetting poll interval to foreground settings.");
-            scheduleNextPoll();
+            console.log("App is active. Fetching immediately and resetting poll interval to foreground settings.");
+            poll();
         } else {
             console.log(`App is inactive. Scheduling next fetch in ${backgroundFetchInterval} minutes.`);
             scheduleNextPoll();
@@ -835,7 +852,7 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
         clearExistingTimeout();
         document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [fetchAndSetPrices, backgroundFetchInterval]);
+  }, [fetchAndSetPrices, foregroundFetchInterval, backgroundFetchInterval]);
 
 
   useEffect(() => {
@@ -1291,6 +1308,8 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
             investmentGoals={investmentGoals} setInvestmentGoals={setInvestmentGoals}
             setIsDataOperationInProgress={setIsDataOperationInProgress}
             onForceRemount={onForceRemount}
+            foregroundFetchInterval={foregroundFetchInterval}
+            setForegroundFetchInterval={setForegroundFetchInterval}
             backgroundFetchInterval={backgroundFetchInterval}
             setBackgroundFetchInterval={setBackgroundFetchInterval}
             showSummary={showSummary}
@@ -1327,9 +1346,18 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
           financialSummary={financialSummary}
           alertThresholds={alertThresholds}
         />;
+      case Screen.ReturnAnalysis:
+        return <ReturnAnalysisScreen
+          financialSummary={financialSummary}
+          monthlyValues={monthlyValues}
+          transactions={mainPortfolioTransactions}
+          accounts={accounts}
+          onBackToHome={() => navigateToScreen(Screen.Home)}
+        />;
       default:
         return <HomeScreen 
           navigateToRebalancing={navigateToRebalancing}
+          navigateToReturnAnalysis={() => navigateToScreen(Screen.ReturnAnalysis)}
           financialSummary={financialSummary}
           alertThresholds={alertThresholds}
           showSummary={showSummary}

@@ -19,6 +19,7 @@ export const Screen = {
   GoalInvesting: 'GOAL_INVESTING',
   HoldingsStatus: 'HOLDINGS_STATUS',
   AssetAllocation: 'ASSET_ALLOCATION',
+  ReturnAnalysis: 'RETURN_ANALYSIS',
 } as const;
 export type Screen = typeof Screen[keyof typeof Screen];
 

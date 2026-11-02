@@ -9,7 +9,8 @@ import {
   Cog8ToothIcon, 
   ChevronDownIcon,
   ChartPieIcon,
-  FlagIcon
+  FlagIcon,
+  ChartBarIcon
 } from '../components/Icons';
 
 interface MenuScreenProps {
@@ -65,6 +66,14 @@ const MenuScreen: React.FC<MenuScreenProps> = ({ setCurrentScreen }) => {
       icon: CurrencyWonIcon,
       color: 'text-rose-500',
       bgColor: 'bg-rose-100 dark:bg-rose-900/50'
+    },
+    {
+      screen: Screen.ReturnAnalysis,
+      label: '상세 수익률 분석',
+      description: '시간가중(TWRR), 금액가중(MWRR), 누적(CCR), 월별 수익률을 정밀 비교 분석합니다.',
+      icon: ChartBarIcon,
+      color: 'text-emerald-500',
+      bgColor: 'bg-emerald-100 dark:bg-emerald-900/50'
     },
     {
       screen: Screen.MonthlyHistory,

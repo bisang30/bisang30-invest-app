@@ -27,6 +27,7 @@ const iconMap: Record<Screen, React.ComponentType<{ className: string }>> = {
   // FIX: Add missing GOAL_INVESTING to iconMap
   [Screen.GoalInvesting]: Squares2X2Icon,
   [Screen.AssetAllocation]: ChartPieIcon,
+  [Screen.ReturnAnalysis]: ChartPieIcon,
 };
 
 const activeColorMap: Record<Screen, string> = {
@@ -45,6 +46,7 @@ const activeColorMap: Record<Screen, string> = {
   // FIX: Add missing GOAL_INVESTING to activeColorMap
   [Screen.GoalInvesting]: 'text-lime-600 dark:text-lime-400',
   [Screen.AssetAllocation]: 'text-indigo-600 dark:text-indigo-400',
+  [Screen.ReturnAnalysis]: 'text-emerald-600 dark:text-emerald-400',
 };
 
 const activeBgColorMap: Record<Screen, string> = {
@@ -63,6 +65,7 @@ const activeBgColorMap: Record<Screen, string> = {
   // FIX: Add missing GOAL_INVESTING to activeBgColorMap
   [Screen.GoalInvesting]: 'bg-lime-100 dark:bg-lime-900/50',
   [Screen.AssetAllocation]: 'bg-indigo-100 dark:bg-indigo-900/50',
+  [Screen.ReturnAnalysis]: 'bg-emerald-100 dark:bg-emerald-900/50',
 };
 
 

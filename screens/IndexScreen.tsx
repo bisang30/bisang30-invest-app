@@ -231,6 +231,8 @@ interface IndexScreenProps {
   setPassword: React.Dispatch<React.SetStateAction<string | null>>;
   setIsDataOperationInProgress: React.Dispatch<React.SetStateAction<boolean>>;
   onForceRemount: () => void;
+  foregroundFetchInterval: number;
+  setForegroundFetchInterval: React.Dispatch<React.SetStateAction<number>>;
   backgroundFetchInterval: number;
   setBackgroundFetchInterval: React.Dispatch<React.SetStateAction<number>>;
   monthlyValues: MonthlyAccountValue[];
@@ -302,6 +304,7 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
   password, setPassword,
   setIsDataOperationInProgress,
   onForceRemount,
+  foregroundFetchInterval, setForegroundFetchInterval,
   backgroundFetchInterval, setBackgroundFetchInterval,
   monthlyValues, setMonthlyValues,
   showSummary, setShowSummary,
@@ -388,7 +391,8 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
   const importFileInputRef = useRef<HTMLInputElement>(null);
   
     // App Settings State
-  const [localBackgroundInterval, setLocalBackgroundInterval] = useState(String(backgroundFetchInterval));
+  const [localForegroundInterval, setLocalForegroundInterval] = useState(String(foregroundFetchInterval || 10));
+  const [localBackgroundInterval, setLocalBackgroundInterval] = useState(String(backgroundFetchInterval || 5));
   
   const [editingThresholds, setEditingThresholds] = useState<AlertThresholds>(alertThresholds);
   const [notificationPermission, setNotificationPermission] = useState(Notification.permission);
@@ -398,7 +402,11 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
   }, [alertThresholds]);
 
   useEffect(() => {
-    setLocalBackgroundInterval(String(backgroundFetchInterval));
+    setLocalForegroundInterval(String(foregroundFetchInterval || 10));
+  }, [foregroundFetchInterval]);
+
+  useEffect(() => {
+    setLocalBackgroundInterval(String(backgroundFetchInterval || 5));
   }, [backgroundFetchInterval]);
 
   const brokerMap = useMemo(() => new Map((brokers || []).map(b => [b.id, b.name])), [brokers]);
@@ -948,24 +956,43 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
     }
   };
   
-    const handleBackgroundIntervalChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleForegroundIntervalChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const value = e.target.value;
+    if (/^\d*$/.test(value)) {
+      setLocalForegroundInterval(value);
+    }
+  };
+
+  const handleBackgroundIntervalChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value;
     if (/^\d*$/.test(value)) {
       setLocalBackgroundInterval(value);
     }
   };
 
-  const handleSaveBackgroundInterval = () => {
+  const handleSaveIntervals = () => {
+    const seconds = parseInt(localForegroundInterval, 10);
     const minutes = parseInt(localBackgroundInterval, 10);
-    if (isNaN(minutes) || minutes < 1) {
-      alert('백그라운드 조회 주기가 1분 이상이어야 합니다.');
-      setLocalBackgroundInterval(String(backgroundFetchInterval));
+
+    if (isNaN(seconds) || seconds < 3) {
+      alert('앱 활성화 시 조회 주기는 최소 3초 이상이어야 합니다.');
+      setLocalForegroundInterval(String(foregroundFetchInterval || 10));
       return;
     }
+
+    if (isNaN(minutes) || minutes < 1) {
+      alert('백그라운드 조회 주기는 최소 1분 이상이어야 합니다.');
+      setLocalBackgroundInterval(String(backgroundFetchInterval || 5));
+      return;
+    }
+
+    setForegroundFetchInterval(seconds);
     setBackgroundFetchInterval(minutes);
-    setToastMessage(`백그라운드 조회 주기가 ${minutes}분으로 설정되었습니다.`);
+    setToastMessage(`주가 조회 주기가 저장되었습니다 (활성: ${seconds}초 / 백그라운드: ${minutes}분).`);
     setTimeout(() => setToastMessage(''), 3000);
   };
+
+  const handleSaveBackgroundInterval = handleSaveIntervals;
   
   const handleThresholdChange = (level: 'global' | 'categories' | 'groups' | 'stocks', type: 'caution' | 'warning', value: string, id?: string) => {
       const numValue = value === '' ? undefined : parseFloat(value);
@@ -1024,7 +1051,7 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
   const LOCAL_STORAGE_KEYS = [
     'theme', 'app-password', 'brokers', 'accounts', 'stocks', 'trades',
     'transactions', 'initialPortfolio', 'monthlyValues', 'data-version', 'bankAccounts',
-    'historicalGains', 'alertThresholds', 'backgroundFetchInterval', 'showSummary', 'investmentGoals',
+    'historicalGains', 'alertThresholds', 'foregroundFetchInterval', 'backgroundFetchInterval', 'showSummary', 'investmentGoals',
     'retirementGoal', 'feeSettings', 'homeScreenPreference'
   ];
   
@@ -1432,7 +1459,8 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
 
       setImportStatus('데이터 변환 중 (13/13): 앱 설정...');
       const appSettingsData = safeSheetToJSON(workbook, '앱설정');
-      let newBackgroundFetchInterval = 30;
+      let newForegroundFetchInterval = 10;
+      let newBackgroundFetchInterval = 5;
       let newShowSummary = true;
       let newHomeScreenPreference: 'HOME' | 'HOLDINGS_STATUS' | 'GOAL_INVESTING' = 'HOME';
       let newFeeSettings: FeeSettings = { ...feeSettings };
@@ -1440,7 +1468,10 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
       appSettingsData.forEach(row => {
           const settingName = row['설정명']?.trim();
           const settingValue = String(row['설정값'] ?? '').trim();
-          if (settingName === '백그라운드 조회 주기 (분)') {
+          if (settingName === '앱 활성화 조회 주기 (초)') {
+              const interval = parseInt(settingValue, 10);
+              if (!isNaN(interval) && interval > 0) newForegroundFetchInterval = interval;
+          } else if (settingName === '백그라운드 조회 주기 (분)') {
               const interval = parseInt(settingValue, 10);
               if (!isNaN(interval) && interval > 0) newBackgroundFetchInterval = interval;
           } else if (settingName === '홈 화면 요약 정보 표시') {
@@ -1476,6 +1507,7 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
         await setDoc(userRef, {
           initialPortfolio: newInitialPortfolio,
           alertThresholds: newAlertThresholds,
+          foregroundFetchInterval: newForegroundFetchInterval,
           backgroundFetchInterval: newBackgroundFetchInterval,
           showSummary: newShowSummary,
           theme: Theme.Light, // Default
@@ -1501,6 +1533,7 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
       localStorage.setItem('monthlyValues', JSON.stringify(newMonthlyValues));
       localStorage.setItem('historicalGains', JSON.stringify(newHistoricalGains));
       localStorage.setItem('alertThresholds', JSON.stringify(newAlertThresholds));
+      localStorage.setItem('foregroundFetchInterval', JSON.stringify(newForegroundFetchInterval));
       localStorage.setItem('backgroundFetchInterval', JSON.stringify(newBackgroundFetchInterval));
       localStorage.setItem('showSummary', JSON.stringify(newShowSummary));
       localStorage.setItem('homeScreenPreference', JSON.stringify(newHomeScreenPreference));
@@ -1551,7 +1584,8 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
       `투자 관리 앱 전체 데이터_${new Date().toISOString().split('T')[0]}`,
       retirementGoal,
       feeSettings,
-      homeScreenPreference
+      homeScreenPreference,
+      foregroundFetchInterval
     );
   };
 
@@ -2599,24 +2633,67 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
                                   </Select>
                                 </div>
                               </div>
-                              <div className="pt-4 mt-4 border-t border-gray-200/50 dark:border-slate-700/50">
-                                <p className="text-sm text-light-secondary dark:text-dark-secondary">
-                                  앱이 백그라운드(비활성) 상태일 때 시세를 가져오는 주기를 설정합니다. 
-                                  주기가 짧을수록 배터리 소모가 늘어날 수 있습니다. (앱 활성 시에는 15분으로 고정)
-                                </p>
-                                <div className="flex items-end gap-4 mt-2">
-                                  <div className="flex-grow">
+                              <div className="pt-4 mt-4 border-t border-gray-200/50 dark:border-slate-700/50 space-y-4">
+                                <div>
+                                  <h4 className="font-semibold text-light-text dark:text-dark-text flex items-center gap-1.5">
+                                    <span>⏱️</span> 실시간 주가 갱신 주기 설정
+                                  </h4>
+                                  <p className="text-sm text-light-secondary dark:text-dark-secondary mt-1">
+                                    앱 활성화(화면을 보고 있을 때)와 백그라운드(화면 비활성/다른 탭) 상태에서의 시세 갱신 주기를 각각 분리하여 설정합니다.
+                                  </p>
+                                </div>
+
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                  <div className="p-3.5 bg-gray-50/80 dark:bg-slate-800/40 rounded-xl border border-gray-200/60 dark:border-slate-700/60">
+                                    <div className="flex items-center justify-between mb-1">
+                                      <label htmlFor="foregroundInterval" className="text-sm font-semibold text-light-text dark:text-dark-text">
+                                        ⚡ 앱 활성화 시 조회 주기
+                                      </label>
+                                      <span className="text-xs px-2 py-0.5 rounded font-medium bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300">
+                                        초(Seconds) 단위
+                                      </span>
+                                    </div>
+                                    <p className="text-xs text-light-secondary dark:text-dark-secondary mb-2">
+                                      앱 화면을 켜두고 보고 있을 때의 시세 갱신 주기 (기본값: 10초, 최소 3초)
+                                    </p>
                                     <Input
-                                      label="백그라운드 조회 주기 (분)"
+                                      label="조회 주기 (초)"
+                                      id="foregroundInterval"
+                                      type="text"
+                                      inputMode="numeric"
+                                      value={localForegroundInterval}
+                                      onChange={handleForegroundIntervalChange}
+                                      placeholder="10"
+                                    />
+                                  </div>
+
+                                  <div className="p-3.5 bg-gray-50/80 dark:bg-slate-800/40 rounded-xl border border-gray-200/60 dark:border-slate-700/60">
+                                    <div className="flex items-center justify-between mb-1">
+                                      <label htmlFor="backgroundInterval" className="text-sm font-semibold text-light-text dark:text-dark-text">
+                                        🌙 백그라운드 조회 주기
+                                      </label>
+                                      <span className="text-xs px-2 py-0.5 rounded font-medium bg-blue-100 text-blue-800 dark:bg-blue-950/70 dark:text-blue-300">
+                                        분(Minutes) 단위
+                                      </span>
+                                    </div>
+                                    <p className="text-xs text-light-secondary dark:text-dark-secondary mb-2">
+                                      앱을 다른 탭으로 내렸거나 비활성 상태일 때의 주기 (기본값: 5분, 최소 1분)
+                                    </p>
+                                    <Input
+                                      label="조회 주기 (분)"
                                       id="backgroundInterval"
                                       type="text"
                                       inputMode="numeric"
                                       value={localBackgroundInterval}
                                       onChange={handleBackgroundIntervalChange}
+                                      placeholder="5"
                                     />
                                   </div>
-                                  <Button onClick={handleSaveBackgroundInterval}>
-                                    저장
+                                </div>
+
+                                <div className="flex justify-end pt-1">
+                                  <Button onClick={handleSaveIntervals} variant="primary" className="text-sm py-2 px-4">
+                                    주가 갱신 주기 저장
                                   </Button>
                                 </div>
                               </div>

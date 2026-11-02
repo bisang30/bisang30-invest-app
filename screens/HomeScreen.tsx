@@ -28,6 +28,7 @@ interface HomeScreenProps {
   monthlyValues: MonthlyAccountValue[];
   transactions: AccountTransaction[];
   accounts: Account[];
+  navigateToReturnAnalysis?: () => void;
 }
 
 const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#AF19FF'];
@@ -43,7 +44,7 @@ const MetricDisplay: React.FC<{ label: string; value: string; tooltip: string }>
 );
 
 
-const HomeScreen: React.FC<HomeScreenProps> = ({ financialSummary, alertThresholds, showSummary, navigateToRebalancing, monthlyValues, transactions, accounts }) => {
+const HomeScreen: React.FC<HomeScreenProps> = ({ financialSummary, alertThresholds, showSummary, navigateToRebalancing, monthlyValues, transactions, accounts, navigateToReturnAnalysis }) => {
   const [selectedYear, setSelectedYear] = useState<number | string>(new Date().getFullYear());
   const [selectedTrendYear, setSelectedTrendYear] = useState<number | string>('전체');
   const [isRebalancingAlertExpanded, setIsRebalancingAlertExpanded] = useState(false);
@@ -308,11 +309,37 @@ const HomeScreen: React.FC<HomeScreenProps> = ({ financialSummary, alertThreshol
       )}
 
       <Card>
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-y-6 gap-x-4">
-          <MetricDisplay label="누적 총 수익률 (CCR)" value={`${financialSummary.ccr.toFixed(2)}%`} tooltip="전체 투자 기간 동안의 총 수익률입니다. (총 수익 / 누적 순입금액)" />
-          <MetricDisplay label="금액가중 수익률 (MWRR)" value={`${financialSummary.mwrr.toFixed(2)}%`} tooltip="입출금 시점과 규모를 모두 반영한 연환산 수익률입니다. 투자자의 실제 성과를 나타냅니다." />
-          <MetricDisplay label="시간가중 수익률 (TWRR)" value={`${financialSummary.twrr.toFixed(2)}%`} tooltip="입출금의 영향을 제거한 순수 포트폴리오의 연환산 수익률입니다." />
-          <MetricDisplay label="올해 (YTD)" value={`${financialSummary.ytd.toFixed(2)}%`} tooltip="올해 1월 1일부터 현재까지의 수익률입니다." />
+        <div className="flex items-center justify-between pb-3 mb-3 border-b border-gray-100 dark:border-slate-800">
+          <h3 className="text-base font-bold text-light-text dark:text-dark-text flex items-center gap-1.5">
+            <span>📈 수익률</span>
+          </h3>
+          {navigateToReturnAnalysis && (
+            <button
+              onClick={navigateToReturnAnalysis}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 transition-colors cursor-pointer"
+            >
+              <span>상세 수익률 분석(TWRR·MWRR) 보기</span>
+              <span>&rarr;</span>
+            </button>
+          )}
+        </div>
+        <div className="grid grid-cols-2 gap-4">
+          <div className="p-3.5 bg-gray-50 dark:bg-slate-800/60 rounded-xl text-center border border-gray-200/60 dark:border-slate-700/60">
+            <p className="text-xs font-medium text-light-secondary dark:text-dark-secondary mb-1" title="전체 투자 기간 동안의 총 수익률입니다. (총 수익 / 누적 순입금액)">
+              총 누적 수익률 (CCR)
+            </p>
+            <p className={`text-2xl font-bold tracking-tight ${financialSummary.ccr >= 0 ? 'text-profit' : 'text-loss'}`}>
+              {financialSummary.ccr >= 0 ? '+' : ''}{financialSummary.ccr.toFixed(2)}%
+            </p>
+          </div>
+          <div className="p-3.5 bg-gray-50 dark:bg-slate-800/60 rounded-xl text-center border border-gray-200/60 dark:border-slate-700/60">
+            <p className="text-xs font-medium text-light-secondary dark:text-dark-secondary mb-1" title="올해 1월 1일부터 현재까지의 수익률입니다.">
+              올해 수익률 (YTD)
+            </p>
+            <p className={`text-2xl font-bold tracking-tight ${financialSummary.ytd >= 0 ? 'text-profit' : 'text-loss'}`}>
+              {financialSummary.ytd >= 0 ? '+' : ''}{financialSummary.ytd.toFixed(2)}%
+            </p>
+          </div>
         </div>
       </Card>
       
