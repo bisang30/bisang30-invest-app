@@ -27,7 +27,18 @@ import { PORTFOLIO_CATEGORIES, DATA_VERSION } from './constants';
 import { auth, db, signInWithGoogle, handleFirestoreError, OperationType } from './firebase';
 import { onAuthStateChanged, User, signOut } from 'firebase/auth';
 import { doc, getDoc, setDoc, collection, getDocs, writeBatch } from 'firebase/firestore';
-import { UserIcon } from './components/Icons';
+import { UserIcon, BellAlertIcon } from './components/Icons';
+import {
+  COLLECTION_LABELS,
+  CollectionComparison,
+  SyncConflictSummary,
+  evaluateCollectionAction,
+  extractLatestDate,
+  formatSyncTimestamp,
+  getLocalCollectionMeta,
+  getUtf8ByteSize,
+  setLocalCollectionMeta,
+} from './services/cloudSyncService';
 
 // Default Data for initial setup
 const defaultBrokerId = 'broker-mirae';
@@ -217,28 +228,120 @@ const calculateTWRR = (monthlyValues: MonthlyAccountValue[], transactions: Accou
 };
 
 
-// Custom hook for auto-saving data to Firestore
-const useAutoSave = (key: string, data: any, user: any, isInitialSyncDone: boolean) => {
+// Custom hook for auto-saving data to Firestore with local metadata tracking, no-op skipping, size checks, and explicit failure reporting
+const useAutoSave = (
+  key: string,
+  localKey: string,
+  data: any,
+  user: User | null,
+  isSyncHealthy: boolean,
+  lastSyncedJsonMapRef: React.MutableRefObject<Record<string, string>>,
+  applyingCloudKeysRef: React.MutableRefObject<Set<string>>,
+  pendingFlushesRef: React.MutableRefObject<Record<string, () => Promise<void>>>,
+  callbacks: {
+    onStart: (key: string) => void;
+    onSuccess: (key: string, ts: number) => void;
+    onError: (key: string, msg: string) => void;
+  }
+) => {
+  const prevJsonRef = useRef<string | null>(null);
+  const callbacksRef = useRef(callbacks);
+  callbacksRef.current = callbacks;
+
+  // 1. Always track local edits in metadata even when logged out, paused, or offline
   useEffect(() => {
-    if (!user || !isInitialSyncDone) return;
-    
-    const timeout = setTimeout(async () => {
+    const jsonStr = JSON.stringify(data);
+    if (prevJsonRef.current === null) {
+      prevJsonRef.current = jsonStr;
+      return;
+    }
+    if (applyingCloudKeysRef.current.has(key)) {
+      applyingCloudKeysRef.current.delete(key);
+      prevJsonRef.current = jsonStr;
+      lastSyncedJsonMapRef.current[key] = jsonStr;
+      return;
+    }
+    if (jsonStr !== prevJsonRef.current) {
+      prevJsonRef.current = jsonStr;
+      setLocalCollectionMeta(localKey, data, Date.now());
+    }
+  }, [data, key, localKey, applyingCloudKeysRef, lastSyncedJsonMapRef]);
+
+  // 2. Cloud auto-save (ONLY active when logged in AND initial/manual sync succeeded without conflicts)
+  useEffect(() => {
+    if (!user || !isSyncHealthy) {
+      delete pendingFlushesRef.current[key];
+      return;
+    }
+
+    const jsonStr = JSON.stringify(data);
+    if (lastSyncedJsonMapRef.current[key] === jsonStr) {
+      delete pendingFlushesRef.current[key];
+      return;
+    }
+
+    const byteSize = getUtf8ByteSize(jsonStr);
+    if (byteSize >= 950_000) {
+      callbacksRef.current.onError(
+        key,
+        `${COLLECTION_LABELS[key] || key} 데이터 용량(${Math.round(byteSize / 1024)}KB)이 클라우드 문서 한도(1MB)에 근접해 자동 저장이 중단되었습니다. 엑셀 내보내기로 백업해 주세요.`
+      );
+      delete pendingFlushesRef.current[key];
+      return;
+    }
+
+    const performSave = async () => {
+      delete pendingFlushesRef.current[key];
       const path = `users/${user.uid}/appData/${key}`;
+      const now = Date.now();
+      const latestDate = extractLatestDate(data) || '';
+      callbacksRef.current.onStart(key);
       try {
-        await setDoc(doc(db, path), { data: JSON.stringify(data) });
-      } catch (e) {
+        await setDoc(doc(db, path), {
+          data: jsonStr,
+          updatedAt: now,
+          itemCount: Array.isArray(data) ? data.length : 0,
+          latestDate,
+        });
+        lastSyncedJsonMapRef.current[key] = jsonStr;
+        setLocalCollectionMeta(localKey, data, now);
+        callbacksRef.current.onSuccess(key, now);
+      } catch (e: unknown) {
         console.warn(`[AutoSave] Error saving ${key} to Firestore:`, e);
+        const rawMsg = e instanceof Error ? e.message : String(e);
+        let friendlyMsg = `${COLLECTION_LABELS[key] || key} 클라우드 자동 저장 실패: ${rawMsg}`;
+        if (rawMsg.includes('Quota') || rawMsg.includes('resource-exhausted')) {
+          friendlyMsg = '클라우드 일일 쓰기 한도가 초과되어 자동 저장에 실패했습니다. 엑셀 백업을 진행해 주세요.';
+        } else if (rawMsg.includes('permission-denied') || rawMsg.includes('insufficient permissions')) {
+          friendlyMsg = '클라우드 저장 권한이 만료되었습니다. 다시 로그인해 주세요.';
+        } else if (rawMsg.includes('offline') || rawMsg.includes('unavailable')) {
+          friendlyMsg = '네트워크가 오프라인이거나 불안정해 클라우드 자동 저장에 실패했습니다.';
+        }
+        callbacksRef.current.onError(key, friendlyMsg);
       }
-    }, 2000);
-    
+    };
+
+    pendingFlushesRef.current[key] = performSave;
+    const timeout = setTimeout(() => {
+      void performSave();
+    }, 1500);
+
     return () => clearTimeout(timeout);
-  }, [data, user, isInitialSyncDone, key]);
+  }, [data, user, isSyncHealthy, key, localKey, lastSyncedJsonMapRef, pendingFlushesRef]);
 };
 
 const App: React.FC<AppProps> = ({ onForceRemount }) => {
   const [user, setUser] = useState<User | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState(true);
   const [isInitialSyncDone, setIsInitialSyncDone] = useState(false);
+  const [isSyncHealthy, setIsSyncHealthy] = useState(false);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<'idle' | 'saving' | 'saved' | 'error' | 'paused'>('idle');
+  const [lastCloudSaveTime, setLastCloudSaveTime] = useState<number | null>(null);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [syncConflict, setSyncConflict] = useState<SyncConflictSummary | null>(null);
+  const [isConflictModalOpen, setIsConflictModalOpen] = useState(false);
+  const [backupOverwriteWarning, setBackupOverwriteWarning] = useState<{ details: string[] } | null>(null);
+
   const [theme, setTheme] = useLocalStorage<Theme>('theme', Theme.Light);
   const [password, setPassword] = useLocalStorage<string | null>('app-password', '9635');
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(!password);
@@ -271,8 +374,91 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
   const [animationClass, setAnimationClass] = useState('');
   const isSyncingRef = useRef(false);
   const syncedUserUidRef = useRef<string | null>(null);
+  const lastSyncedJsonMapRef = useRef<Record<string, string>>({});
+  const applyingCloudKeysRef = useRef<Set<string>>(new Set());
+  const pendingFlushesRef = useRef<Record<string, () => Promise<void>>>({});
 
-  // Comprehensive Firestore <-> Local data synchronization
+  const autoSaveCallbacks = useMemo(() => ({
+    onStart: () => {
+      setCloudSyncStatus('saving');
+    },
+    onSuccess: (_key: string, ts: number) => {
+      setCloudSyncStatus('saved');
+      setLastCloudSaveTime(ts);
+      setCloudSyncError(null);
+    },
+    onError: (_key: string, msg: string) => {
+      setCloudSyncStatus('error');
+      setCloudSyncError(msg);
+    },
+  }), []);
+
+  // Flush pending auto-saves immediately when the app goes to background or closes (critical on mobile)
+  useEffect(() => {
+    const flushPending = () => {
+      const flushes = Object.values(pendingFlushesRef.current) as Array<() => Promise<void>>;
+      if (flushes.length > 0) {
+        flushes.forEach(fn => { void fn(); });
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPending();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', flushPending);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', flushPending);
+    };
+  }, []);
+
+  const collectionSpecs = useMemo(() => [
+    { colName: 'brokers', localKey: 'brokers', setter: setBrokers },
+    { colName: 'accounts', localKey: 'accounts', setter: setAccounts },
+    { colName: 'bankAccounts', localKey: 'bankAccounts', setter: setBankAccounts },
+    { colName: 'stocks', localKey: 'stocks', setter: setStocks },
+    { colName: 'trades', localKey: 'trades', setter: setTrades },
+    { colName: 'transactions', localKey: 'transactions', setter: setTransactions },
+    { colName: 'goals', localKey: 'investmentGoals', altLocalKey: 'goals', setter: setInvestmentGoals },
+    { colName: 'monthlyValues', localKey: 'monthlyValues', setter: setMonthlyValues },
+    { colName: 'historicalGains', localKey: 'historicalGains', setter: setHistoricalGains },
+  ], [setBrokers, setAccounts, setBankAccounts, setStocks, setTrades, setTransactions, setInvestmentGoals, setMonthlyValues, setHistoricalGains]);
+
+  const applyCloudSettings = useCallback((settings: Record<string, any> | null) => {
+    if (!settings) return;
+    if (settings.initialPortfolio) setInitialPortfolio(settings.initialPortfolio);
+    if (settings.alertThresholds) setAlertThresholds(settings.alertThresholds);
+    if (settings.foregroundFetchInterval) setForegroundFetchInterval(settings.foregroundFetchInterval);
+    if (settings.backgroundFetchInterval) setBackgroundFetchInterval(settings.backgroundFetchInterval);
+    if (settings.showSummary !== undefined) setShowSummary(settings.showSummary);
+    if (settings.theme) setTheme(settings.theme);
+    if (settings.homeScreenPreference) setHomeScreenPreference(settings.homeScreenPreference);
+    if (settings.retirementGoal) setRetirementGoal(settings.retirementGoal);
+    if (settings.password) setPassword(settings.password);
+    if (settings.feeSettings) setFeeSettings(settings.feeSettings);
+  }, [setInitialPortfolio, setAlertThresholds, setForegroundFetchInterval, setBackgroundFetchInterval, setShowSummary, setTheme, setHomeScreenPreference, setRetirementGoal, setPassword, setFeeSettings]);
+
+  const saveEmergencyLocalBackup = useCallback((comparisons: CollectionComparison[]) => {
+    try {
+      const snapshot: Record<string, any> = { savedAt: Date.now() };
+      let hasAnyData = false;
+      for (const comp of comparisons) {
+        if (comp.localItems.length > 0) {
+          snapshot[comp.colName] = comp.localItems;
+          hasAnyData = true;
+        }
+      }
+      if (hasAnyData) {
+        localStorage.setItem('emergency_pre_sync_backup', JSON.stringify(snapshot));
+      }
+    } catch (e) {
+      console.warn('[Sync] Failed to write emergency pre-sync backup:', e);
+    }
+  }, []);
+
+  // Comprehensive Firestore <-> Local data synchronization with conflict & failure guards
   const syncDataWithFirestore = useCallback(async (currentUser: User, isManualTrigger = false) => {
     if (isSyncingRef.current) {
       console.log("[Sync] Sync already in progress, skipping duplicate call.");
@@ -280,96 +466,37 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
     }
     isSyncingRef.current = true;
     setIsDataOperationInProgress(true);
+    setIsSyncHealthy(false);
 
-    const withTimeout = <T,>(p: Promise<T>, ms = 12000): Promise<T> =>
+    const withTimeout = <T,>(p: Promise<T>, ms = 15000): Promise<T> =>
       Promise.race([
         p,
         new Promise<T>((_, reject) => setTimeout(() => reject(new Error('Fetch timeout')), ms))
       ]);
 
     try {
-      console.log(`[Sync] Starting sync for user: ${currentUser.uid} (${currentUser.email})`);
+      console.log(`[Sync] Starting safe sync for user: ${currentUser.uid} (${currentUser.email})`);
 
-      // 1. Sync User Settings
+      // 1. Load User Settings (do NOT apply yet if collection conflicts occur)
+      let cloudSettings: Record<string, any> | null = null;
+      let settingsReadFailed = false;
       try {
         const userRef = doc(db, 'users', currentUser.uid);
-        const userSnap = await withTimeout(getDoc(userRef), 12000);
+        const userSnap = await withTimeout(getDoc(userRef), 15000);
         if (userSnap.exists()) {
-          const settings = userSnap.data();
-          if (settings.initialPortfolio) setInitialPortfolio(settings.initialPortfolio);
-          if (settings.alertThresholds) setAlertThresholds(settings.alertThresholds);
-          if (settings.foregroundFetchInterval) setForegroundFetchInterval(settings.foregroundFetchInterval);
-          if (settings.backgroundFetchInterval) setBackgroundFetchInterval(settings.backgroundFetchInterval);
-          if (settings.showSummary !== undefined) setShowSummary(settings.showSummary);
-          if (settings.theme) setTheme(settings.theme);
-          if (settings.homeScreenPreference) setHomeScreenPreference(settings.homeScreenPreference);
-          if (settings.retirementGoal) setRetirementGoal(settings.retirementGoal);
-          if (settings.password) setPassword(settings.password);
-          if (settings.feeSettings) setFeeSettings(settings.feeSettings);
+          cloudSettings = userSnap.data();
         }
       } catch (err) {
+        settingsReadFailed = true;
         console.warn("[Sync] Error loading user settings document:", err);
       }
 
-      // Helper to sync an individual collection
-      const syncCollection = async (
-        colName: string,
-        setter: (items: any) => void,
-        localKey: string,
-        altLocalKey?: string
-      ): Promise<{ name: string; count: number; source: string }> => {
-        let cloudItems: any[] | null = null;
+      // 2. Inspect every collection WITHOUT mutating local or cloud first
+      const inspectCollection = async (spec: typeof collectionSpecs[number]): Promise<CollectionComparison> => {
+        const { colName, localKey, altLocalKey } = spec;
+        const label = COLLECTION_LABELS[colName] || colName;
 
-        // Step A: Try appData document schema (JSON stringified payload)
-        try {
-          const appDataRef = doc(db, 'users', currentUser.uid, 'appData', colName);
-          const appDataSnap = await withTimeout(getDoc(appDataRef), 12000);
-          if (appDataSnap.exists() && appDataSnap.data()?.data) {
-            const parsed = JSON.parse(appDataSnap.data().data);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              cloudItems = parsed;
-              console.log(`[Sync] Found ${cloudItems.length} items in appData/${colName}`);
-            }
-          }
-        } catch (e) {
-          console.warn(`[Sync] Failed to read appData/${colName}:`, e);
-        }
-
-        // Step B: If appData had 0 items, check subcollection schema
-        if (!cloudItems || cloudItems.length === 0) {
-          try {
-            const colRef = collection(db, 'users', currentUser.uid, colName);
-            const snap = await withTimeout(getDocs(colRef), 12000);
-            if (!snap.empty) {
-              cloudItems = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-              console.log(`[Sync] Found ${cloudItems.length} items in subcollection '${colName}'`);
-              
-              // Cache to appData for faster future reads
-              try {
-                const appDataRef = doc(db, 'users', currentUser.uid, 'appData', colName);
-                await setDoc(appDataRef, { data: JSON.stringify(cloudItems) });
-              } catch (cacheErr) {
-                console.warn(`[Sync] Failed to cache '${colName}' to appData:`, cacheErr);
-              }
-            }
-          } catch (e) {
-            console.warn(`[Sync] Failed to read subcollection '${colName}':`, e);
-          }
-        }
-
-        // Step C: If 'goals', also check 'investmentGoals' subcollection
-        if (colName === 'goals' && (!cloudItems || cloudItems.length === 0)) {
-          try {
-            const colRef = collection(db, 'users', currentUser.uid, 'investmentGoals');
-            const snap = await withTimeout(getDocs(colRef), 12000);
-            if (!snap.empty) {
-              cloudItems = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-              console.log(`[Sync] Found ${cloudItems.length} items in subcollection 'investmentGoals'`);
-            }
-          } catch (e) { /* ignore */ }
-        }
-
-        // Step D: Local fallback & safety check against overwriting with empty array
+        // Read local items
         const rawLocal = localStorage.getItem(localKey) || (altLocalKey ? localStorage.getItem(altLocalKey) : null);
         let localItems: any[] = [];
         try {
@@ -377,59 +504,189 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
             const parsedLocal = JSON.parse(rawLocal);
             if (Array.isArray(parsedLocal)) localItems = parsedLocal;
           }
-        } catch (e) { /* ignore */ }
-
-        if (cloudItems && cloudItems.length > 0) {
-          setter(cloudItems);
-          return { name: colName, count: cloudItems.length, source: 'cloud' };
-        } else if (localItems.length > 0) {
-          // Cloud has no data for this collection, but local storage has data!
-          // NEVER wipe local data! Upload local data to cloud so it's safely backed up:
-          console.log(`[Sync] Cloud empty for '${colName}', preserving ${localItems.length} local items & uploading to cloud`);
-          try {
-            const appDataRef = doc(db, 'users', currentUser.uid, 'appData', colName);
-            await setDoc(appDataRef, { data: JSON.stringify(localItems) });
-          } catch (uploadErr) {
-            console.warn(`[Sync] Failed to upload local '${colName}' to cloud:`, uploadErr);
-          }
-          return { name: colName, count: localItems.length, source: 'local' };
+        } catch {
+          // ignore malformed local JSON
         }
 
-        return { name: colName, count: 0, source: 'empty' };
+        let cloudItems: any[] | null = null;
+        let cloudUpdatedAt = 0;
+        let cloudLatestDate: string | null = null;
+        let cloudDocExists = false;
+        let readFailed = false;
+        let readError: string | undefined;
+
+        // Step A: Try appData document schema (canonical)
+        try {
+          const appDataRef = doc(db, 'users', currentUser.uid, 'appData', colName);
+          const appDataSnap = await withTimeout(getDoc(appDataRef), 15000);
+          if (appDataSnap.exists()) {
+            cloudDocExists = true;
+            const docData = appDataSnap.data();
+            cloudUpdatedAt = Number(docData?.updatedAt) || 0;
+            cloudLatestDate = typeof docData?.latestDate === 'string' && docData.latestDate ? docData.latestDate : null;
+            if (docData?.data) {
+              const parsed = JSON.parse(docData.data);
+              if (Array.isArray(parsed)) {
+                cloudItems = parsed;
+              }
+            } else {
+              cloudItems = [];
+            }
+          }
+        } catch (e: unknown) {
+          readFailed = true;
+          readError = e instanceof Error ? e.message : String(e);
+          console.warn(`[Sync] Failed to read appData/${colName}:`, e);
+        }
+
+        // Step B: Legacy subcollection fallback ONLY if appData read succeeded AND document truly does not exist yet
+        if (!readFailed && !cloudDocExists) {
+          try {
+            const colRef = collection(db, 'users', currentUser.uid, colName);
+            const snap = await withTimeout(getDocs(colRef), 15000);
+            if (!snap.empty) {
+              cloudItems = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+              cloudDocExists = true;
+              console.log(`[Sync] Found ${cloudItems.length} legacy items in subcollection '${colName}'`);
+            }
+          } catch (e: unknown) {
+            readFailed = true;
+            readError = e instanceof Error ? e.message : String(e);
+            console.warn(`[Sync] Failed to read subcollection '${colName}':`, e);
+          }
+
+          if (!readFailed && !cloudDocExists && colName === 'goals') {
+            try {
+              const colRef = collection(db, 'users', currentUser.uid, 'investmentGoals');
+              const snap = await withTimeout(getDocs(colRef), 15000);
+              if (!snap.empty) {
+                cloudItems = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+                cloudDocExists = true;
+              }
+            } catch (e: unknown) {
+              readFailed = true;
+              readError = e instanceof Error ? e.message : String(e);
+            }
+          }
+        }
+
+        const evalResult = evaluateCollectionAction({
+          colName,
+          localKey,
+          localItems,
+          cloudItems,
+          cloudUpdatedAt,
+          cloudLatestDate,
+          cloudDocExists,
+          readFailed,
+          readError,
+        });
+
+        return { ...evalResult, label };
       };
 
-      const results = await Promise.allSettled([
-        syncCollection('brokers', setBrokers, 'brokers'),
-        syncCollection('accounts', setAccounts, 'accounts'),
-        syncCollection('bankAccounts', setBankAccounts, 'bankAccounts'),
-        syncCollection('stocks', setStocks, 'stocks'),
-        syncCollection('trades', setTrades, 'trades'),
-        syncCollection('transactions', setTransactions, 'transactions'),
-        syncCollection('goals', setInvestmentGoals, 'investmentGoals', 'goals'),
-        syncCollection('monthlyValues', setMonthlyValues, 'monthlyValues'),
-        syncCollection('historicalGains', setHistoricalGains, 'historicalGains'),
-      ]);
+      const comparisons = await Promise.all(collectionSpecs.map(inspectCollection));
+      const failedReads = comparisons.filter(c => c.readFailed);
+
+      // Guard 1: If ANY read failed or timed out, NEVER upload local data or enable AutoSave!
+      if (failedReads.length > 0 || settingsReadFailed) {
+        const msg = '클라우드 데이터를 안전하게 불러오지 못했습니다 (네트워크 지연 또는 오류). 기존 클라우드 데이터를 보호하기 위해 자동 저장이 일시 중지되었습니다.';
+        setIsSyncHealthy(false);
+        setCloudSyncStatus('error');
+        setCloudSyncError(msg);
+        if (isManualTrigger) {
+          alert(`${msg}\n\n인터넷 연결을 확인한 뒤 다시 시도해 주세요.`);
+        }
+        return;
+      }
+
+      const conflictingCollections = comparisons.filter(c => c.action === 'conflict');
+      const safeApplyCloudCollections = comparisons.filter(c => c.action === 'apply_cloud');
+      const safeUploadLocalCollections = comparisons.filter(c => c.action === 'upload_local');
+
+      // Guard 2: If ANY conflict is detected (e.g., local has newer/more data than cloud), pause & ask the user!
+      if (conflictingCollections.length > 0) {
+        setIsSyncHealthy(false);
+        setCloudSyncStatus('paused');
+        setCloudSyncError('현재 기기(로컬)와 클라우드의 데이터가 서로 다릅니다. 데이터 유실 방지를 위해 확인 전까지 자동 저장이 일시 중지되었습니다.');
+        setSyncConflict({
+          comparisons,
+          conflictingCollections,
+          safeApplyCloudCollections,
+          safeUploadLocalCollections,
+          cloudSettings,
+        });
+        setIsConflictModalOpen(true);
+        return;
+      }
+
+      // 3. Clean sync: apply cloud updates, upload first-time local collections, and sync metadata
+      if (safeApplyCloudCollections.length > 0) {
+        saveEmergencyLocalBackup(comparisons);
+      }
+
+      const specMap = new Map(collectionSpecs.map(s => [s.colName, s]));
+      for (const comp of comparisons) {
+        const spec = specMap.get(comp.colName);
+        if (!spec) continue;
+
+        if (comp.action === 'apply_cloud' && comp.cloudItems) {
+          const jsonStr = JSON.stringify(comp.cloudItems);
+          applyingCloudKeysRef.current.add(comp.colName);
+          lastSyncedJsonMapRef.current[comp.colName] = jsonStr;
+          setLocalCollectionMeta(comp.localKey, comp.cloudItems, comp.cloudMeta.updatedAt || Date.now());
+          spec.setter(comp.cloudItems);
+        } else if (comp.action === 'upload_local') {
+          const jsonStr = JSON.stringify(comp.localItems);
+          const ts = comp.localMeta.updatedAt || Date.now();
+          await setDoc(doc(db, 'users', currentUser.uid, 'appData', comp.colName), {
+            data: jsonStr,
+            updatedAt: ts,
+            itemCount: comp.localItems.length,
+            latestDate: comp.localMeta.latestDate || '',
+          });
+          lastSyncedJsonMapRef.current[comp.colName] = jsonStr;
+          setLocalCollectionMeta(comp.localKey, comp.localItems, ts);
+        } else if (comp.action === 'noop') {
+          lastSyncedJsonMapRef.current[comp.colName] = JSON.stringify(comp.localItems);
+          if (comp.cloudMeta.updatedAt > 0 && comp.localMeta.updatedAt === 0) {
+            setLocalCollectionMeta(comp.localKey, comp.localItems, comp.cloudMeta.updatedAt);
+          }
+        }
+      }
+
+      if (cloudSettings) {
+        applyCloudSettings(cloudSettings);
+      }
+
+      setSyncConflict(null);
+      setIsConflictModalOpen(false);
+      setIsSyncHealthy(true);
+      setCloudSyncStatus('saved');
+      setCloudSyncError(null);
+      setLastCloudSaveTime(Date.now());
 
       if (isManualTrigger) {
-        const counts: Record<string, number> = {};
-        results.forEach(res => {
-          if (res.status === 'fulfilled') {
-            counts[res.value.name] = res.value.count;
-          }
+        const countMap: Record<string, number> = {};
+        comparisons.forEach(c => {
+          countMap[c.colName] = c.action === 'apply_cloud' ? c.cloudMeta.count : c.localMeta.count;
         });
-        alert(`클라우드 동기화 완료!\n- 보유종목: ${counts['stocks'] || 0}건\n- 매매기록: ${counts['trades'] || 0}건\n- 증권계좌: ${counts['accounts'] || 0}건\n- 입출금: ${counts['transactions'] || 0}건\n- 확정손익: ${counts['historicalGains'] || 0}건`);
+        alert(`클라우드 동기화 완료!\n- 보유종목: ${countMap['stocks'] || 0}건\n- 매매기록: ${countMap['trades'] || 0}건\n- 증권계좌: ${countMap['accounts'] || 0}건\n- 입출금: ${countMap['transactions'] || 0}건\n- 확정손익: ${countMap['historicalGains'] || 0}건`);
       }
     } catch (error) {
       console.error("[Sync] Error syncing from Firestore:", error);
+      setIsSyncHealthy(false);
+      setCloudSyncStatus('error');
+      setCloudSyncError('클라우드 동기화 중 오류가 발생했습니다. 기존 데이터 보호를 위해 자동 저장이 일시 중지되었습니다.');
       if (isManualTrigger) {
-        alert("클라우드 동기화 중 오류가 발생했습니다. 콘솔 로그를 확인해 주세요.");
+        alert("클라우드 동기화 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.");
       }
     } finally {
       setIsDataOperationInProgress(false);
       setIsInitialSyncDone(true);
       isSyncingRef.current = false;
     }
-  }, [setBrokers, setAccounts, setBankAccounts, setStocks, setTrades, setTransactions, setInvestmentGoals, setMonthlyValues, setHistoricalGains, setInitialPortfolio, setAlertThresholds, setForegroundFetchInterval, setBackgroundFetchInterval, setShowSummary, setTheme, setHomeScreenPreference, setRetirementGoal, setPassword, setFeeSettings]);
+  }, [collectionSpecs, applyCloudSettings, saveEmergencyLocalBackup]);
 
   const syncRef = useRef(syncDataWithFirestore);
   useEffect(() => {
@@ -449,47 +706,62 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
       } else {
         syncedUserUidRef.current = null;
         setIsInitialSyncDone(false);
+        setIsSyncHealthy(false);
+        setCloudSyncStatus('idle');
+        setCloudSyncError(null);
+        setSyncConflict(null);
+        setIsConflictModalOpen(false);
       }
     });
     return () => unsubscribe();
   }, []);
 
-  // Auto-save hooks
-  useAutoSave('brokers', brokers, user, isInitialSyncDone);
-  useAutoSave('accounts', accounts, user, isInitialSyncDone);
-  useAutoSave('bankAccounts', bankAccounts, user, isInitialSyncDone);
-  useAutoSave('stocks', stocks, user, isInitialSyncDone);
-  useAutoSave('trades', trades, user, isInitialSyncDone);
-  useAutoSave('transactions', transactions, user, isInitialSyncDone);
-  useAutoSave('goals', investmentGoals, user, isInitialSyncDone);
-  useAutoSave('monthlyValues', monthlyValues, user, isInitialSyncDone);
-  useAutoSave('historicalGains', historicalGains, user, isInitialSyncDone);
+  // Auto-save hooks (guarded by isSyncHealthy)
+  useAutoSave('brokers', 'brokers', brokers, user, isSyncHealthy, lastSyncedJsonMapRef, applyingCloudKeysRef, pendingFlushesRef, autoSaveCallbacks);
+  useAutoSave('accounts', 'accounts', accounts, user, isSyncHealthy, lastSyncedJsonMapRef, applyingCloudKeysRef, pendingFlushesRef, autoSaveCallbacks);
+  useAutoSave('bankAccounts', 'bankAccounts', bankAccounts, user, isSyncHealthy, lastSyncedJsonMapRef, applyingCloudKeysRef, pendingFlushesRef, autoSaveCallbacks);
+  useAutoSave('stocks', 'stocks', stocks, user, isSyncHealthy, lastSyncedJsonMapRef, applyingCloudKeysRef, pendingFlushesRef, autoSaveCallbacks);
+  useAutoSave('trades', 'trades', trades, user, isSyncHealthy, lastSyncedJsonMapRef, applyingCloudKeysRef, pendingFlushesRef, autoSaveCallbacks);
+  useAutoSave('transactions', 'transactions', transactions, user, isSyncHealthy, lastSyncedJsonMapRef, applyingCloudKeysRef, pendingFlushesRef, autoSaveCallbacks);
+  useAutoSave('goals', 'investmentGoals', investmentGoals, user, isSyncHealthy, lastSyncedJsonMapRef, applyingCloudKeysRef, pendingFlushesRef, autoSaveCallbacks);
+  useAutoSave('monthlyValues', 'monthlyValues', monthlyValues, user, isSyncHealthy, lastSyncedJsonMapRef, applyingCloudKeysRef, pendingFlushesRef, autoSaveCallbacks);
+  useAutoSave('historicalGains', 'historicalGains', historicalGains, user, isSyncHealthy, lastSyncedJsonMapRef, applyingCloudKeysRef, pendingFlushesRef, autoSaveCallbacks);
 
-  // Auto-save settings
+  // Auto-save settings (also guarded by isSyncHealthy & skips no-op writes)
+  const lastSyncedSettingsRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!user || !isInitialSyncDone) return;
+    if (!user || !isSyncHealthy) return;
+    const settingsPayload = {
+      email: user.email,
+      initialPortfolio,
+      alertThresholds,
+      foregroundFetchInterval,
+      backgroundFetchInterval,
+      showSummary,
+      theme,
+      homeScreenPreference,
+      retirementGoal,
+      password,
+      feeSettings,
+    };
+    const serialized = JSON.stringify(settingsPayload);
+    if (lastSyncedSettingsRef.current === null) {
+      lastSyncedSettingsRef.current = serialized;
+      return;
+    }
+    if (lastSyncedSettingsRef.current === serialized) return;
+
     const timeout = setTimeout(async () => {
       const path = `users/${user.uid}`;
       try {
-        await setDoc(doc(db, path), {
-          email: user.email,
-          initialPortfolio,
-          alertThresholds,
-          foregroundFetchInterval,
-          backgroundFetchInterval,
-          showSummary,
-          theme,
-          homeScreenPreference,
-          retirementGoal,
-          password,
-          feeSettings
-        }, { merge: true });
+        await setDoc(doc(db, path), { ...settingsPayload, updatedAt: Date.now() }, { merge: true });
+        lastSyncedSettingsRef.current = serialized;
       } catch (e) {
         console.warn(`[AutoSave] Error saving settings to Firestore:`, e);
       }
-    }, 2000);
+    }, 1500);
     return () => clearTimeout(timeout);
-  }, [initialPortfolio, alertThresholds, foregroundFetchInterval, backgroundFetchInterval, showSummary, theme, homeScreenPreference, retirementGoal, password, feeSettings, user, isInitialSyncDone]);
+  }, [initialPortfolio, alertThresholds, foregroundFetchInterval, backgroundFetchInterval, showSummary, theme, homeScreenPreference, retirementGoal, password, feeSettings, user, isSyncHealthy]);
 
   const handleGoogleLogin = async () => {
     try {
@@ -512,6 +784,11 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
       setUser(null);
       syncedUserUidRef.current = null;
       setIsInitialSyncDone(false);
+      setIsSyncHealthy(false);
+      setCloudSyncStatus('idle');
+      setCloudSyncError(null);
+      setSyncConflict(null);
+      setIsConflictModalOpen(false);
       alert("로그아웃되었습니다.");
     } catch (error) {
       console.error("Logout Error:", error);
@@ -526,7 +803,7 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
     await syncDataWithFirestore(user, true);
   }, [user, syncDataWithFirestore]);
 
-  const handleManualBackupToCloud = useCallback(async () => {
+  const executeBackupToCloud = useCallback(async (forceOverwrite = false) => {
     if (!user) {
       alert("로그인이 필요합니다.");
       return;
@@ -534,23 +811,77 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
     setIsDataOperationInProgress(true);
     try {
       const collectionsToBackup = [
-        { name: 'brokers', data: brokers },
-        { name: 'accounts', data: accounts },
-        { name: 'bankAccounts', data: bankAccounts },
-        { name: 'stocks', data: stocks },
-        { name: 'trades', data: trades },
-        { name: 'transactions', data: transactions },
-        { name: 'goals', data: investmentGoals },
-        { name: 'monthlyValues', data: monthlyValues },
-        { name: 'historicalGains', data: historicalGains },
+        { name: 'brokers', localKey: 'brokers', data: brokers },
+        { name: 'accounts', localKey: 'accounts', data: accounts },
+        { name: 'bankAccounts', localKey: 'bankAccounts', data: bankAccounts },
+        { name: 'stocks', localKey: 'stocks', data: stocks },
+        { name: 'trades', localKey: 'trades', data: trades },
+        { name: 'transactions', localKey: 'transactions', data: transactions },
+        { name: 'goals', localKey: 'investmentGoals', data: investmentGoals },
+        { name: 'monthlyValues', localKey: 'monthlyValues', data: monthlyValues },
+        { name: 'historicalGains', localKey: 'historicalGains', data: historicalGains },
       ];
 
-      await Promise.all(
-        collectionsToBackup.map(item =>
-          setDoc(doc(db, 'users', user.uid, 'appData', item.name), {
-            data: JSON.stringify(item.data || [])
+      // Guard against overwriting newer cloud data when manually clicking Backup
+      if (!forceOverwrite) {
+        const warningDetails: string[] = [];
+        const checkKeys = ['trades', 'transactions', 'monthlyValues', 'stocks'];
+        await Promise.all(
+          checkKeys.map(async (keyName) => {
+            const target = collectionsToBackup.find(c => c.name === keyName);
+            if (!target) return;
+            try {
+              const snap = await getDoc(doc(db, 'users', user.uid, 'appData', keyName));
+              if (snap.exists() && snap.data()?.data) {
+                const parsed = JSON.parse(snap.data().data);
+                if (Array.isArray(parsed)) {
+                  const cloudCount = parsed.length;
+                  const cloudUpdatedAt = Number(snap.data()?.updatedAt) || 0;
+                  const cloudLatestDate = (typeof snap.data()?.latestDate === 'string' && snap.data().latestDate) || extractLatestDate(parsed);
+                  const localCount = (target.data || []).length;
+                  const localMeta = getLocalCollectionMeta(target.localKey, target.data || []);
+
+                  const cloudHasMore = cloudCount > localCount;
+                  const cloudHasNewerDate = Boolean(cloudLatestDate && (!localMeta.latestDate || cloudLatestDate > localMeta.latestDate));
+                  const cloudHasNewerTs = cloudUpdatedAt > 0 && localMeta.updatedAt > 0 && cloudUpdatedAt > localMeta.updatedAt + 5000;
+
+                  if (cloudHasMore || cloudHasNewerDate || cloudHasNewerTs) {
+                    const label = COLLECTION_LABELS[keyName] || keyName;
+                    warningDetails.push(
+                      `${label}: 클라우드(${cloudCount}건${cloudLatestDate ? `, 최근 ${cloudLatestDate}` : ''}) vs 현재 기기(${localCount}건${localMeta.latestDate ? `, 최근 ${localMeta.latestDate}` : ''})`
+                    );
+                  }
+                }
+              }
+            } catch {
+              // ignore pre-check network error
+            }
           })
-        )
+        );
+
+        if (warningDetails.length > 0) {
+          setBackupOverwriteWarning({ details: warningDetails });
+          return;
+        }
+      }
+
+      const now = Date.now();
+      await Promise.all(
+        collectionsToBackup.map(async (item) => {
+          const payload = JSON.stringify(item.data || []);
+          const byteSize = getUtf8ByteSize(payload);
+          if (byteSize >= 980_000) {
+            throw new Error(`${COLLECTION_LABELS[item.name] || item.name} 용량(${Math.round(byteSize / 1024)}KB)이 1MB 제한에 근접하여 백업할 수 없습니다.`);
+          }
+          await setDoc(doc(db, 'users', user.uid, 'appData', item.name), {
+            data: payload,
+            updatedAt: now,
+            itemCount: Array.isArray(item.data) ? item.data.length : 0,
+            latestDate: extractLatestDate(item.data || []) || '',
+          });
+          lastSyncedJsonMapRef.current[item.name] = payload;
+          setLocalCollectionMeta(item.localKey, item.data || [], now);
+        })
       );
 
       await setDoc(doc(db, 'users', user.uid), {
@@ -564,17 +895,93 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
         homeScreenPreference,
         retirementGoal,
         password,
-        feeSettings
+        feeSettings,
+        updatedAt: now,
       }, { merge: true });
 
+      setBackupOverwriteWarning(null);
+      setSyncConflict(null);
+      setIsConflictModalOpen(false);
+      setIsSyncHealthy(true);
+      setCloudSyncStatus('saved');
+      setCloudSyncError(null);
+      setLastCloudSaveTime(now);
       alert("현재 데이터가 클라우드에 안전하게 백업되었습니다.");
-    } catch (e) {
+    } catch (e: unknown) {
       console.error("[Backup] Error backing up data:", e);
-      alert("클라우드 백업 중 오류가 발생했습니다.");
+      const msg = e instanceof Error ? e.message : String(e);
+      setCloudSyncStatus('error');
+      setCloudSyncError(`클라우드 백업 실패: ${msg}`);
+      alert(`클라우드 백업 중 오류가 발생했습니다: ${msg}`);
     } finally {
       setIsDataOperationInProgress(false);
     }
   }, [user, brokers, accounts, bankAccounts, stocks, trades, transactions, investmentGoals, monthlyValues, historicalGains, initialPortfolio, alertThresholds, foregroundFetchInterval, backgroundFetchInterval, showSummary, theme, homeScreenPreference, retirementGoal, password, feeSettings]);
+
+  const handleManualBackupToCloud = useCallback(async () => {
+    await executeBackupToCloud(false);
+  }, [executeBackupToCloud]);
+
+  const handleExportEmergencyExcel = useCallback(() => {
+    exportAllData(
+      brokers,
+      accounts,
+      bankAccounts,
+      stocks,
+      initialPortfolio,
+      trades,
+      transactions,
+      monthlyValues,
+      historicalGains,
+      alertThresholds,
+      backgroundFetchInterval,
+      showSummary,
+      investmentGoals,
+      `투자_데이터_안전백업_${new Date().toISOString().split('T')[0]}`,
+      retirementGoal,
+      feeSettings,
+      homeScreenPreference,
+      foregroundFetchInterval
+    );
+  }, [brokers, accounts, bankAccounts, stocks, initialPortfolio, trades, transactions, monthlyValues, historicalGains, alertThresholds, backgroundFetchInterval, showSummary, investmentGoals, retirementGoal, feeSettings, homeScreenPreference, foregroundFetchInterval]);
+
+  const resolveConflictUseLocal = useCallback(async () => {
+    await executeBackupToCloud(true);
+  }, [executeBackupToCloud]);
+
+  const resolveConflictUseCloud = useCallback(() => {
+    if (!syncConflict) return;
+    saveEmergencyLocalBackup(syncConflict.comparisons);
+    const specMap = new Map(collectionSpecs.map(s => [s.colName, s]));
+
+    for (const comp of syncConflict.comparisons) {
+      const spec = specMap.get(comp.colName);
+      if (!spec || !comp.cloudItems) continue;
+      if (comp.cloudDocExists || comp.cloudItems.length > 0) {
+        const jsonStr = JSON.stringify(comp.cloudItems);
+        applyingCloudKeysRef.current.add(comp.colName);
+        lastSyncedJsonMapRef.current[comp.colName] = jsonStr;
+        setLocalCollectionMeta(comp.localKey, comp.cloudItems, comp.cloudMeta.updatedAt || Date.now());
+        spec.setter(comp.cloudItems);
+      }
+    }
+    if (syncConflict.cloudSettings) {
+      applyCloudSettings(syncConflict.cloudSettings);
+    }
+
+    setSyncConflict(null);
+    setIsConflictModalOpen(false);
+    setIsSyncHealthy(true);
+    setCloudSyncStatus('saved');
+    setCloudSyncError(null);
+    setLastCloudSaveTime(Date.now());
+  }, [syncConflict, collectionSpecs, applyCloudSettings, saveEmergencyLocalBackup]);
+
+  const resolveConflictDefer = useCallback(() => {
+    setIsConflictModalOpen(false);
+    setIsSyncHealthy(false);
+    setCloudSyncStatus('paused');
+  }, []);
 
   const handleManualRefresh = async () => {
     if (isRefreshing) return;
@@ -1391,7 +1798,53 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
           onSyncFromCloud={handleManualSyncFromCloud}
           onBackupToCloud={handleManualBackupToCloud}
           onLogout={handleLogout}
+          cloudSyncStatus={cloudSyncStatus}
+          lastCloudSaveTime={lastCloudSaveTime}
+          cloudSyncError={cloudSyncError}
         />
+
+        {user && (cloudSyncStatus === 'error' || cloudSyncStatus === 'paused') && (
+          <div className={`mb-4 p-3.5 rounded-xl border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs shadow-sm ${
+            cloudSyncStatus === 'error'
+              ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800/60 text-red-900 dark:text-red-200'
+              : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800/60 text-amber-900 dark:text-amber-200'
+          }`}>
+            <div className="flex items-start gap-2.5">
+              <BellAlertIcon className={`w-5 h-5 shrink-0 mt-0.5 ${cloudSyncStatus === 'error' ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'}`} />
+              <div>
+                <p className="font-bold text-sm">
+                  {cloudSyncStatus === 'error' ? '클라우드 자동 저장 오류 (데이터 보호 중)' : '클라우드 동기화 충돌 대기 (자동 저장 일시 중지)'}
+                </p>
+                <p className="mt-0.5 opacity-90">
+                  {cloudSyncError || '기존 클라우드/로컬 데이터가 덮어씌워지지 않도록 자동 저장을 멈췄습니다.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2 self-end sm:self-auto shrink-0">
+              {syncConflict ? (
+                <button
+                  onClick={() => setIsConflictModalOpen(true)}
+                  className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-lg text-xs shadow-sm transition-colors cursor-pointer"
+                >
+                  충돌 해결하기
+                </button>
+              ) : (
+                <button
+                  onClick={handleManualSyncFromCloud}
+                  className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white font-semibold rounded-lg text-xs shadow-sm transition-colors cursor-pointer"
+                >
+                  동기화 재시도
+                </button>
+              )}
+              <button
+                onClick={handleExportEmergencyExcel}
+                className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-600 text-light-text dark:text-dark-text font-semibold rounded-lg text-xs shadow-sm hover:bg-gray-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+              >
+                엑셀 백업
+              </button>
+            </div>
+          </div>
+        )}
 
         {!user && !isAuthLoading && (
           <div className="mb-4 p-3.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200 shadow-sm">
@@ -1448,6 +1901,102 @@ const App: React.FC<AppProps> = ({ onForceRemount }) => {
             <Button onClick={() => handleAppExit(false)} variant="secondary">그냥 종료</Button>
             <Button onClick={() => handleAppExit(true)} className="bg-loss text-white hover:bg-red-700 focus:ring-red-500">내보내고 종료</Button>
         </div>
+      </Modal>
+
+      <Modal
+        isOpen={isConflictModalOpen && Boolean(syncConflict)}
+        onClose={resolveConflictDefer}
+        title="⚠️ 클라우드 동기화 충돌 확인"
+      >
+        {syncConflict && (
+          <div className="space-y-4 text-sm">
+            <p className="text-light-text dark:text-dark-text leading-relaxed">
+              현재 기기(로컬)와 클라우드에 저장된 데이터가 서로 다릅니다. <strong>오래된 데이터로 최신 데이터가 덮어씌워지는 것을 막기 위해</strong> 자동 동기화를 잠시 멈췄습니다.
+            </p>
+
+            <div className="max-h-60 overflow-y-auto border border-gray-200 dark:border-slate-700 rounded-lg divide-y divide-gray-200 dark:divide-slate-700 text-xs">
+              {syncConflict.conflictingCollections.map((c) => (
+                <div key={c.colName} className="p-3 bg-gray-50/70 dark:bg-slate-800/50 space-y-1.5">
+                  <div className="font-bold text-light-text dark:text-dark-text">{c.label}</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="p-2 rounded bg-blue-50 dark:bg-blue-950/40 border border-blue-200/70 dark:border-blue-800/50">
+                      <div className="font-semibold text-blue-800 dark:text-blue-300">현재 기기 (로컬)</div>
+                      <div className="mt-0.5 text-light-text dark:text-dark-text font-bold">{c.localMeta.count}건</div>
+                      {c.localMeta.latestDate && <div className="text-[11px] opacity-80">최근일: {c.localMeta.latestDate}</div>}
+                      <div className="text-[11px] opacity-75">수정: {formatSyncTimestamp(c.localMeta.updatedAt)}</div>
+                    </div>
+                    <div className="p-2 rounded bg-purple-50 dark:bg-purple-950/40 border border-purple-200/70 dark:border-purple-800/50">
+                      <div className="font-semibold text-purple-800 dark:text-purple-300">클라우드</div>
+                      <div className="mt-0.5 text-light-text dark:text-dark-text font-bold">{c.cloudMeta.count}건</div>
+                      {c.cloudMeta.latestDate && <div className="text-[11px] opacity-80">최근일: {c.cloudMeta.latestDate}</div>}
+                      <div className="text-[11px] opacity-75">저장: {formatSyncTimestamp(c.cloudMeta.updatedAt)}</div>
+                    </div>
+                  </div>
+                  {c.conflictReason && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300">{c.conflictReason}</p>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="p-2.5 bg-gray-100 dark:bg-slate-800 rounded-lg flex items-center justify-between gap-2 text-xs">
+              <span className="text-light-secondary dark:text-dark-secondary">선택 전 현재 기기 데이터를 파일로 보관하려면:</span>
+              <Button onClick={handleExportEmergencyExcel} variant="secondary" className="text-xs py-1 px-2.5 shrink-0">
+                엑셀로 먼저 백업
+              </Button>
+            </div>
+
+            <div className="flex flex-col gap-2 pt-2">
+              <Button onClick={resolveConflictUseLocal} className="w-full justify-center">
+                현재 기기(로컬) 데이터 유지 &amp; 클라우드 덮어쓰기
+              </Button>
+              <Button onClick={resolveConflictUseCloud} variant="secondary" className="w-full justify-center">
+                클라우드 데이터 불러오기 (현재 기기 덮어쓰기)
+              </Button>
+              <Button onClick={resolveConflictDefer} variant="secondary" className="w-full justify-center text-xs">
+                보류 (자동 저장 일시 중지 상태로 계속 보기)
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(backupOverwriteWarning)}
+        onClose={() => setBackupOverwriteWarning(null)}
+        title="⚠️ 클라우드에 더 최신 데이터가 있습니다"
+      >
+        {backupOverwriteWarning && (
+          <div className="space-y-4 text-sm">
+            <p className="text-light-text dark:text-dark-text leading-relaxed">
+              클라우드에 현재 기기보다 <strong>더 많거나 더 최신 날짜의 데이터</strong>가 저장되어 있습니다. 그래도 현재 기기 데이터로 클라우드를 덮어쓰시겠습니까?
+            </p>
+            <ul className="list-disc list-inside space-y-1 text-xs bg-amber-50 dark:bg-amber-950/30 p-3 rounded-lg border border-amber-200 dark:border-amber-800/50 text-amber-900 dark:text-amber-200">
+              {backupOverwriteWarning.details.map((d, i) => (
+                <li key={i}>{d}</li>
+              ))}
+            </ul>
+            <div className="flex flex-col sm:flex-row justify-end gap-2 pt-2">
+              <Button onClick={() => setBackupOverwriteWarning(null)} variant="secondary">
+                취소
+              </Button>
+              <Button
+                onClick={() => {
+                  setBackupOverwriteWarning(null);
+                  void handleManualSyncFromCloud();
+                }}
+              >
+                클라우드 데이터 확인/불러오기
+              </Button>
+              <Button
+                onClick={() => { void executeBackupToCloud(true); }}
+                className="bg-loss text-white hover:bg-red-700 focus:ring-red-500"
+              >
+                그래도 클라우드 덮어쓰기
+              </Button>
+            </div>
+          </div>
+        )}
       </Modal>
     </div>
   );

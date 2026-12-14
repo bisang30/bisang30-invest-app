@@ -7,6 +7,7 @@ import Modal from '../components/ui/Modal';
 import { Broker, Account, Stock, InitialPortfolio, PortfolioCategory, Trade, AccountTransaction, BankAccount, Theme, TradeType, TransactionType, MonthlyAccountValue, HistoricalGain, AlertThresholds, Screen, InvestmentGoal, FeeSettings, RetirementGoal } from '../types';
 import { PORTFOLIO_CATEGORIES, DATA_VERSION } from '../constants';
 import { exportAllData } from '../services/exportService';
+import { extractLatestDate, setLocalCollectionMeta } from '../services/cloudSyncService';
 import * as XLSX from 'xlsx';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { collection, writeBatch, doc, setDoc } from 'firebase/firestore';
@@ -879,8 +880,11 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
       onConfirm: () => {
         const updatedTrades = (trades || []).map(t => t.goalId === goalId ? { ...t, goalId: undefined } : t);
         const updatedTransactions = (transactions || []).map(t => t.goalId === goalId ? { ...t, goalId: undefined } : t);
+        const now = Date.now();
         localStorage.setItem('trades', JSON.stringify(updatedTrades));
         localStorage.setItem('transactions', JSON.stringify(updatedTransactions));
+        setLocalCollectionMeta('trades', updatedTrades, now);
+        setLocalCollectionMeta('transactions', updatedTransactions, now);
   
         setInvestmentGoals(prev => (prev || []).filter(g => g.id !== goalId));
         closeConfirmationModal();
@@ -1101,11 +1105,17 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
           return xlsxLib.utils.sheet_to_json(ws);
       };
 
+      const importTimestamp = Date.now();
       const saveToFirebase = async (collectionName: string, dataArray: any[]) => {
         if (!user) return;
         try {
           const appDataRef = doc(db, 'users', user.uid, 'appData', collectionName);
-          await setDoc(appDataRef, { data: JSON.stringify(dataArray) });
+          await setDoc(appDataRef, {
+            data: JSON.stringify(dataArray),
+            updatedAt: importTimestamp,
+            itemCount: Array.isArray(dataArray) ? dataArray.length : 0,
+            latestDate: extractLatestDate(dataArray) || '',
+          });
         } catch (e) {
           console.error(`Error saving ${collectionName} to appData:`, e);
           handleFirestoreError(e, OperationType.WRITE, `users/${user.uid}/appData/${collectionName}`);
@@ -1513,7 +1523,8 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
           theme: Theme.Light, // Default
           homeScreenPreference: newHomeScreenPreference,
           retirementGoal: newRetirementGoal,
-          feeSettings: newFeeSettings
+          feeSettings: newFeeSettings,
+          updatedAt: importTimestamp,
         }, { merge: true });
       }
 
@@ -1542,6 +1553,16 @@ const IndexScreen: React.FC<IndexScreenProps> = ({
         localStorage.setItem('retirementGoal', JSON.stringify(newRetirementGoal));
       }
       localStorage.setItem('data-version', String(DATA_VERSION));
+
+      setLocalCollectionMeta('investmentGoals', newGoals, importTimestamp);
+      setLocalCollectionMeta('brokers', newBrokers, importTimestamp);
+      setLocalCollectionMeta('bankAccounts', newBankAccounts, importTimestamp);
+      setLocalCollectionMeta('accounts', newAccounts, importTimestamp);
+      setLocalCollectionMeta('stocks', newStocks, importTimestamp);
+      setLocalCollectionMeta('trades', newTrades, importTimestamp);
+      setLocalCollectionMeta('transactions', newTransactions, importTimestamp);
+      setLocalCollectionMeta('monthlyValues', newMonthlyValues, importTimestamp);
+      setLocalCollectionMeta('historicalGains', newHistoricalGains, importTimestamp);
 
       setImportStatus('불러오기 완료! 앱을 새로고침합니다.');
       setTimeout(() => onForceRemount(), 1000);

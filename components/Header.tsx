@@ -15,6 +15,9 @@ interface HeaderProps {
   onSyncFromCloud?: () => Promise<void>;
   onBackupToCloud?: () => Promise<void>;
   onLogout?: () => Promise<void>;
+  cloudSyncStatus?: 'idle' | 'saving' | 'saved' | 'error' | 'paused';
+  lastCloudSaveTime?: number | null;
+  cloudSyncError?: string | null;
 }
 
 const screenTitles: Record<Screen, string> = {
@@ -45,7 +48,10 @@ const Header: React.FC<HeaderProps> = ({
   isRefreshing,
   onSyncFromCloud,
   onBackupToCloud,
-  onLogout
+  onLogout,
+  cloudSyncStatus = 'idle',
+  lastCloudSaveTime,
+  cloudSyncError,
 }) => {
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -118,7 +124,7 @@ const Header: React.FC<HeaderProps> = ({
           <div className="relative" ref={menuRef}>
             <button
               onClick={() => setIsUserMenuOpen(!isUserMenuOpen)}
-              className="flex items-center gap-2 focus:outline-none focus:ring-2 focus:ring-light-primary dark:focus:ring-dark-primary rounded-full"
+              className="relative flex items-center gap-2 focus:outline-none focus:ring-2 focus:ring-light-primary dark:focus:ring-dark-primary rounded-full"
               aria-label="User menu"
               title={user.email || '사용자 계정'}
             >
@@ -126,27 +132,71 @@ const Header: React.FC<HeaderProps> = ({
                 <img
                   src={user.photoURL}
                   alt="User"
-                  className="w-8 h-8 rounded-full border-2 border-light-primary dark:border-dark-primary hover:opacity-90 transition-opacity"
+                  className={`w-8 h-8 rounded-full border-2 hover:opacity-90 transition-opacity ${
+                    cloudSyncStatus === 'error'
+                      ? 'border-red-500'
+                      : cloudSyncStatus === 'paused'
+                      ? 'border-amber-500'
+                      : 'border-light-primary dark:border-dark-primary'
+                  }`}
                   referrerPolicy="no-referrer"
                 />
               ) : (
-                <div className="w-8 h-8 rounded-full bg-light-card dark:bg-dark-card border-2 border-light-primary dark:border-dark-primary flex items-center justify-center">
+                <div className={`w-8 h-8 rounded-full bg-light-card dark:bg-dark-card border-2 flex items-center justify-center ${
+                  cloudSyncStatus === 'error'
+                    ? 'border-red-500'
+                    : cloudSyncStatus === 'paused'
+                    ? 'border-amber-500'
+                    : 'border-light-primary dark:border-dark-primary'
+                }`}>
                   <UserIcon className="w-5 h-5 text-light-primary dark:text-dark-primary" />
                 </div>
+              )}
+              {(cloudSyncStatus === 'error' || cloudSyncStatus === 'paused') && (
+                <span className={`absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white dark:border-slate-900 ${
+                  cloudSyncStatus === 'error' ? 'bg-red-500' : 'bg-amber-500'
+                }`} />
               )}
             </button>
 
             {isUserMenuOpen && (
-              <div className="absolute right-0 mt-2 w-64 bg-white dark:bg-slate-800 rounded-xl shadow-2xl border border-gray-100 dark:border-slate-700 py-3 px-4 z-50 animate-in fade-in slide-in-from-top-2 duration-150">
+              <div className="absolute right-0 mt-2 w-72 bg-white dark:bg-slate-800 rounded-xl shadow-2xl border border-gray-100 dark:border-slate-700 py-3 px-4 z-50 animate-in fade-in slide-in-from-top-2 duration-150">
                 <div className="border-b border-gray-100 dark:border-slate-700 pb-2 mb-2">
                   <p className="text-xs text-light-secondary dark:text-dark-secondary font-medium">연결된 구글 계정</p>
                   <p className="text-sm font-semibold text-light-text dark:text-dark-text truncate mt-0.5" title={user.email || ''}>
                     {user.email}
                   </p>
-                  <div className="flex items-center gap-1.5 mt-1.5 text-xs text-emerald-600 dark:text-emerald-400 font-medium">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                    클라우드 자동 동기화 활성
-                  </div>
+                  {cloudSyncStatus === 'error' ? (
+                    <div className="mt-1.5 text-xs text-red-600 dark:text-red-400 font-medium">
+                      <div className="flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-full bg-red-500 shrink-0"></span>
+                        <span>클라우드 동기화 오류 (자동 저장 중지)</span>
+                      </div>
+                      {cloudSyncError && <p className="text-[11px] opacity-85 mt-0.5 line-clamp-2">{cloudSyncError}</p>}
+                    </div>
+                  ) : cloudSyncStatus === 'paused' ? (
+                    <div className="flex items-center gap-1.5 mt-1.5 text-xs text-amber-600 dark:text-amber-400 font-medium">
+                      <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0"></span>
+                      <span>충돌 확인 대기 (자동 저장 일시 중지)</span>
+                    </div>
+                  ) : cloudSyncStatus === 'saving' ? (
+                    <div className="flex items-center gap-1.5 mt-1.5 text-xs text-blue-600 dark:text-blue-400 font-medium">
+                      <span className="w-2 h-2 rounded-full bg-blue-500 animate-ping shrink-0"></span>
+                      <span>클라우드에 저장 중...</span>
+                    </div>
+                  ) : (
+                    <div className="mt-1.5 text-xs text-emerald-600 dark:text-emerald-400 font-medium">
+                      <div className="flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0"></span>
+                        <span>클라우드 자동 동기화 활성</span>
+                      </div>
+                      {lastCloudSaveTime && (
+                        <p className="text-[11px] text-light-secondary dark:text-dark-secondary mt-0.5">
+                          마지막 저장: {new Date(lastCloudSaveTime).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-col gap-1.5 py-1">
